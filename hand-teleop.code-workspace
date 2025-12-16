@@ -1,0 +1,11 @@
+{
+	"folders": [
+		{
+			"path": "../hand-teleop"
+		},
+		{
+			"path": "../ros_jazzy"
+		}
+	],
+	"settings": {}
+}

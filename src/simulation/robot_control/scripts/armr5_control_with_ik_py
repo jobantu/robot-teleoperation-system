@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from typing import List
+
+import numpy as np
+
+# ROS 2
+import rclpy
+from rclpy.duration import Duration
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+# Ament to locate packages
+from ament_index_python.packages import get_package_share_directory
+
+# Qt / GUI
+from PyQt6.QtCore import QTimer, pyqtSignal, QObject
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QLineEdit, QPushButton
+)
+
+# Plotting
+import pyqtgraph as pg
+
+# IK
+from ikpy.chain import Chain
+
+
+def deg2rad(d): return d * math.pi / 180.0
+def rad2deg(r): return r * 180.0 / math.pi
+def clamp(v, lo, hi): return max(lo, min(hi, v))
+
+
+class ArmR5ControlGUI(Node, QObject):
+    jointStateUpdated = pyqtSignal(list)  # angles in degrees
+
+    def __init__(self):
+        Node.__init__(self, node_name="armr5_control_gui_py")
+        QObject.__init__(self)
+
+        # ---- Parameters ----
+        self.joint_names: List[str] = self.declare_parameter(
+            "joint_names", ["R0_Yaw", "R1_Pitch", "R2_Pitch", "R3_Yaw", "R4_Pitch"]
+        ).value
+        self.trajectory_topic: str = self.declare_parameter(
+            "trajectory_topic", "/armr5_controller/joint_trajectory"
+        ).value
+        self.max_vel: List[float] = self.declare_parameter(
+            "max_velocity", [1.0] * len(self.joint_names)
+        ).value
+        self.max_acc: List[float] = self.declare_parameter(
+            "max_acceleration", [1.5] * len(self.joint_names)
+        ).value
+        self.sample_rate_hz: float = self.declare_parameter("sample_rate_hz", 100.0).value
+        self.safety_factor: float = self.declare_parameter("safety_factor", 1.25).value
+        self.min_duration: float = self.declare_parameter("min_duration", 1.0).value
+        self.max_duration: float = self.declare_parameter("max_duration", 10.0).value
+        self.start_delay_sec: float = self.declare_parameter("start_delay_sec", 0.3).value
+        self.horizon_sec: float = self.declare_parameter("plot_horizon_sec", 15.0).value
+        self.auto_rescale_y: bool = self.declare_parameter("plot_auto_rescale_y", True).value
+
+        # Geometry (URDF-derived; used for reach checks / bias only)
+        self.base_height = 0.15825
+        self.L_upper = 0.22112379
+        self.L_forearm = 0.2325
+        self.L_tool = self.declare_parameter("L_tool_offset", 0.0).value
+
+        # xacro path
+        default_xacro = os.path.join(
+            get_package_share_directory("robot_description"), "urdf", "r5a_v_ros.urdf.xacro"
+        )
+        self.xacro_path: str = self.declare_parameter("xacro_path", default_xacro).value
+
+        # State
+        self.current_pos_rad = [0.0] * len(self.joint_names)
+        self.have_state = False
+        self.last_target_deg = [0.0] * len(self.joint_names)
+        self.command_epoch = self.get_clock().now()
+
+        # ROS I/O
+        self.joint_sub = self.create_subscription(
+            JointState, "/joint_states", self.joint_state_cb, 10
+        )
+        self.traj_pub = self.create_publisher(JointTrajectory, self.trajectory_topic, 10)
+        self.jointStateUpdated.connect(self.update_joint_labels)
+
+        # ---- IKPY chain from XACRO/URDF ----
+        self.chain = self._build_chain_from_xacro(
+            xacro_path=self.xacro_path,
+            base_elements=["base_link"],      # exact name from your URDF
+            last_link_name="R5A_link5",       # wrist (no gripper)
+            disable_gripper=True
+        )
+        self.ik_indices = self._compute_joint_indices(self.chain, self.joint_names)
+
+        # URDF joint limits (for optional clamp)
+        self.urdf_limits = {}
+        for link in self.chain.links:
+            if hasattr(link, "bounds") and link.bounds is not None and link.name in self.joint_names:
+                self.urdf_limits[link.name] = tuple(link.bounds)  # (min, max) in radians
+
+        # ---- GUI ----
+        self.app = QApplication(sys.argv)
+        self.window = QMainWindow()
+        self.window.setWindowTitle("ArmR5 Control GUI (Python + ikpy)")
+        central = QWidget(); self.window.setCentralWidget(central)
+        self.layout = QVBoxLayout(central)
+
+        # Joint rows
+        self.angle_entries: List[QLineEdit] = []
+        self.angle_labels: List[QLabel] = []
+        self.max_vel_labels: List[QLabel] = []
+        self.max_acc_labels: List[QLabel] = []
+        self.diff_labels: List[QLabel] = []
+        for i, name in enumerate(self.joint_names):
+            row = QHBoxLayout()
+            lab = QLabel(f"{name}: --"); self.angle_labels.append(lab)
+            entry = QLineEdit("0"); entry.setMaximumWidth(80); self.angle_entries.append(entry)
+            diff = QLabel("Diff: 0.00000°"); self.diff_labels.append(diff)
+            mv = QLabel(f"Max Vel: {self.max_vel[i]:.2f} rad/s"); self.max_vel_labels.append(mv)
+            ma = QLabel(f"Max Acc: {self.max_acc[i]:.2f} rad/s^2"); self.max_acc_labels.append(ma)
+            row.addWidget(lab); row.addWidget(entry); row.addWidget(diff); row.addWidget(mv); row.addWidget(ma)
+            self.layout.addLayout(row)
+
+        # Target XYZ label (live)
+        self.target_xyz_label = QLabel("Target XYZ: -- cm")
+        self.layout.addWidget(self.target_xyz_label)
+
+        btn_joint = QPushButton("Move to Joint Angles")
+        btn_joint.clicked.connect(self.move_to_joint_angles)
+        self.layout.addWidget(btn_joint)
+
+        # XYZ inputs
+        self.layout.addWidget(QLabel("Enter X, Y, Z (cm):"))
+        xyz_row = QHBoxLayout()
+        self.x_entry = QLineEdit("0")
+        self.y_entry = QLineEdit("0")
+        self.z_entry = QLineEdit("0")
+        xyz_row.addWidget(QLabel("X:")); xyz_row.addWidget(self.x_entry)
+        xyz_row.addWidget(QLabel("Y:")); xyz_row.addWidget(self.y_entry)
+        xyz_row.addWidget(QLabel("Z:")); xyz_row.addWidget(self.z_entry)
+        self.layout.addLayout(xyz_row)
+
+        btn_cart = QPushButton("Move to Position")
+        btn_cart.clicked.connect(self.move_to_cartesian_position)
+        self.layout.addWidget(btn_cart)
+
+        # ---------- Plot styling ----------
+        pg.setConfigOptions(antialias=True)
+        pg.setConfigOption("background", "w")
+        pg.setConfigOption("foreground", "k")
+
+        # XYZ plot
+        self.xyz_plot = pg.PlotWidget(title="End-effector XYZ (cm)")
+        self.xyz_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.xyz_plot.setLabel("bottom", "Time (s)")
+        self.xyz_plot.setLabel("left", "Position (cm)")
+        self.xyz_legend = self.xyz_plot.addLegend(offset=(10, 10))
+        if self.xyz_legend is not None:
+            self.xyz_legend.setBrush(pg.mkBrush("w"))
+            self.xyz_legend.setPen(pg.mkPen("k"))
+        pen_x = pg.mkPen("#1f77b4", width=2)
+        pen_y = pg.mkPen("#ff7f0e", width=2)
+        pen_z = pg.mkPen("#2ca02c", width=2)
+        self.curve_x = self.xyz_plot.plot(name="X (cm)", pen=pen_x)
+        self.curve_y = self.xyz_plot.plot(name="Y (cm)", pen=pen_y)
+        self.curve_z = self.xyz_plot.plot(name="Z (cm)", pen=pen_z)
+        self.layout.addWidget(self.xyz_plot)
+
+        # Joint angles plot
+        self.ang_plot = pg.PlotWidget(title="Joint Angles (deg)")
+        self.ang_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.ang_plot.setLabel("bottom", "Time (s)")
+        self.ang_plot.setLabel("left", "Angle (deg)")
+        self.ang_legend = self.ang_plot.addLegend(offset=(10, 10))
+        if self.ang_legend is not None:
+            self.ang_legend.setBrush(pg.mkBrush("w"))
+            self.ang_legend.setPen(pg.mkPen("k"))
+        joint_colors = ["#1f77b4", "#d62728", "#9467bd", "#17becf", "#8c564b"]
+        self.joint_curves = []
+        for name, col in zip(self.joint_names, joint_colors):
+            self.joint_curves.append(self.ang_plot.plot(name=name, pen=pg.mkPen(col, width=2)))
+        self.layout.addWidget(self.ang_plot)
+
+        self.status_label = QLabel("Ready (5-DOF, quintic trajectories, ikpy IK from XACRO)")
+        self.layout.addWidget(self.status_label)
+
+        self.window.resize(1100, 850)
+        self.window.show()
+
+        # Plot buffers
+        self.t_buf = []; self.x_buf = []; self.y_buf = []; self.z_buf = []
+        self.joint_buf = [[] for _ in self.joint_names]
+
+        # Timers and ROS spin
+        self.plot_timer = QTimer(self); self.plot_timer.timeout.connect(self.update_plots)
+        self.plot_timer.start(100)
+        self.exec_thread = threading.Thread(target=rclpy.spin, args=(self,), daemon=True)
+        self.exec_thread.start()
+
+    # ---------- Build IK chain helpers ----------
+    def _build_chain_from_xacro(
+        self,
+        xacro_path: str,
+        base_elements: List[str],
+        last_link_name: str,
+        disable_gripper: bool
+    ) -> Chain:
+        try:
+            urdf_xml = subprocess.check_output(["xacro", xacro_path]).decode("utf-8")
+        except Exception as e:
+            self.get_logger().error(f"Failed to run xacro on {xacro_path}: {e}")
+            raise
+
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".urdf") as f:
+            f.write(urdf_xml)
+            tmp_urdf = f.name
+
+        chain = Chain.from_urdf_file(tmp_urdf, base_elements=base_elements)
+
+        # Active mask up to last_link_name, then False
+        active_mask = []
+        include = True
+        last_found = False
+        for link in chain.links:
+            active_mask.append(include)
+            if link.name == last_link_name:
+                include = False
+                last_found = True
+
+        if not last_found:
+            self.get_logger().warn(
+                f"Warning: last_link_name '{last_link_name}' not found; using all links."
+            )
+
+        # First link is the base (make it inactive)
+        if active_mask:
+            active_mask[0] = False
+
+        # Disable any gripper bits if requested
+        if disable_gripper:
+            for i, link in enumerate(chain.links):
+                nm = link.name
+                if ("Gripper" in nm) or ("Servo" in nm) or ("Finger" in nm) or ("PivotArm" in nm):
+                    active_mask[i] = False
+
+        chain.active_links_mask = active_mask
+
+        try:
+            os.unlink(tmp_urdf)
+        except Exception:
+            pass
+
+        self.get_logger().info(
+            f"IK chain built. Base={base_elements}; Links: {len(chain.links)}; Active up to '{last_link_name}'."
+        )
+        return chain
+
+    @staticmethod
+    def _compute_joint_indices(chain: Chain, joint_names: List[str]) -> dict:
+        name_to_index = {}
+        for idx, link in enumerate(chain.links):
+            if link.name in joint_names:
+                name_to_index[link.name] = idx
+        missing = [n for n in joint_names if n not in name_to_index]
+        if missing:
+            raise RuntimeError(f"Could not find joints in IK chain: {missing}")
+        return name_to_index
+
+    # ---------- ROS callbacks ----------
+    def joint_state_cb(self, msg: JointState):
+        name_to_pos = {}
+        for i, n in enumerate(msg.name):
+            if i < len(msg.position):
+                name_to_pos[n] = msg.position[i]
+
+        ok = True
+        new_deg = []
+        for jn in self.joint_names:
+            if jn not in name_to_pos:
+                ok = False
+                break
+            pos = float(name_to_pos[jn])
+            new_deg.append(rad2deg(pos))
+
+        if ok:
+            for i, jn in enumerate(self.joint_names):
+                self.current_pos_rad[i] = name_to_pos[jn]
+            self.have_state = True
+            self.jointStateUpdated.emit(new_deg)
+
+    # ---------- GUI updates ----------
+    def update_joint_labels(self, angles_deg: List[float]):
+        for i, a in enumerate(angles_deg):
+            self.angle_labels[i].setText(f"{self.joint_names[i]}: {a:.5f}°")
+        # keep diff relative to last command
+        for i, a in enumerate(angles_deg):
+            diff = self.last_target_deg[i] - a
+            self.diff_labels[i].setText(f"Diff: {diff:.5f}°")
+
+    # ---------- Plotting ----------
+    def _auto_scale_xyz_plot(self):
+        if not self.auto_rescale_y:
+            return
+        if not self.x_buf:
+            return
+        mn = min(min(self.x_buf), min(self.y_buf), min(self.z_buf))
+        mx = max(max(self.x_buf), max(self.y_buf), max(self.z_buf))
+        if mn == mx:
+            mn -= 1.0; mx += 1.0
+        margin = 0.05 * max(1.0, abs(mx - mn))
+        self.xyz_plot.setYRange(mn - margin, mx + margin, padding=0.0)
+
+    def _auto_scale_ang_plot(self):
+        if not self.auto_rescale_y:
+            return
+        if not self.t_buf:
+            return
+        vals = []
+        for jb in self.joint_buf:
+            vals += jb
+        if not vals:
+            return
+        mn = min(vals); mx = max(vals)
+        if mn == mx:
+            mn -= 1.0; mx += 1.0
+        margin = 0.05 * max(1.0, abs(mx - mn))
+        self.ang_plot.setYRange(mn - margin, mx + margin, padding=0.0)
+
+    def update_plots(self):
+        if not self.have_state:
+            return
+        now = self.get_clock().now()
+        t = (now - self.command_epoch).nanoseconds * 1e-9
+
+        # FK via ikpy (use current joints)
+        q_full = [0.0] * len(self.chain.links)
+        for name, idx in self.ik_indices.items():
+            q_full[idx] = self.current_pos_rad[self.joint_names.index(name)]
+
+        T = self.chain.forward_kinematics(q_full)
+        x_old = float(T[0, 3]); y_old = float(T[1, 3]); z_old = float(T[2, 3])
+
+        # Native URDF axes (no swap) -> cm
+        x_cm = x_old * 100.0
+        y_cm = y_old * 100.0
+        z_cm = z_old * 100.0
+
+        self.t_buf.append(t); self.x_buf.append(x_cm); self.y_buf.append(y_cm); self.z_buf.append(z_cm)
+        for i, a in enumerate(self.current_pos_rad):
+            if len(self.joint_buf[i]) >= len(self.t_buf) - 1:
+                self.joint_buf[i].append(rad2deg(a))
+            else:
+                self.joint_buf[i] += [rad2deg(a)]
+
+        # Trim horizon
+        while self.t_buf and self.t_buf[-1] - self.t_buf[0] > self.horizon_sec:
+            self.t_buf.pop(0); self.x_buf.pop(0); self.y_buf.pop(0); self.z_buf.pop(0)
+            for jb in self.joint_buf:
+                if jb: jb.pop(0)
+
+        # Update curves
+        self.curve_x.setData(self.t_buf, self.x_buf)
+        self.curve_y.setData(self.t_buf, self.y_buf)
+        self.curve_z.setData(self.t_buf, self.z_buf)
+        for i, c in enumerate(self.joint_curves):
+            c.setData(self.t_buf, self.joint_buf[i])
+
+        # Auto-scale plots to actual values
+        self._auto_scale_xyz_plot()
+        self._auto_scale_ang_plot()
+
+    # ---------- Trajectory planning (quintic) ----------
+    @staticmethod
+    def quintic_zero_bv_ba(q0, q1, T):
+        dq = q1 - q0
+        a0 = q0; a1 = 0.0; a2 = 0.0
+        a3 = 10.0 * dq / (T ** 3)
+        a4 = -15.0 * dq / (T ** 4)
+        a5 = 6.0 * dq / (T ** 5)
+        return (a0, a1, a2, a3, a4, a5)
+
+    @staticmethod
+    def eval_quintic(c, t):
+        a0, a1, a2, a3, a4, a5 = c
+        t2 = t * t; t3 = t2 * t; t4 = t3 * t; t5 = t4 * t
+        q = a0 + a1*t + a2*t2 + a3*t3 + a4*t4 + a5*t5
+        qd = a1 + 2*a2*t + 3*a3*t2 + 4*a4*t3 + 5*a5*t4
+        qdd = 2*a2 + 6*a3*t + 12*a4*t2 + 20*a5*t3
+        return q, qd, qdd
+
+    def compute_duration_sync(self, q0: List[float], q1: List[float]) -> float:
+        T = self.min_duration
+        for i in range(len(q0)):
+            dq = abs(q1[i] - q0[i]) + 1e-9
+            t_vel = dq / max(1e-6, self.max_vel[i])
+            t_acc = 2.0 * math.sqrt(dq / max(1e-6, self.max_acc[i]))
+            ti = max(t_vel, t_acc)
+            T = max(T, ti)
+        T *= self.safety_factor
+        T = clamp(T, self.min_duration, self.max_duration)
+        return T
+
+    def reset_plots_for_new_command(self, expect_duration_sec: float):
+        self.command_epoch = self.get_clock().now()
+        self.t_buf.clear(); self.x_buf.clear(); self.y_buf.clear(); self.z_buf.clear()
+        for jb in self.joint_buf: jb.clear()
+
+    def plan_and_publish(self, q_target_rad: List[float]):
+        if not self.have_state:
+            self.status_label.setText("Error: No joint_states yet.")
+            return
+        if len(q_target_rad) != len(self.joint_names):
+            self.status_label.setText("Error: Target size != joint count.")
+            return
+
+        q0 = list(self.current_pos_rad)
+        q1 = list(q_target_rad)
+        T = self.compute_duration_sync(q0, q1)
+        dt = 1.0 / max(10.0, self.sample_rate_hz)
+        N = max(2, int(math.ceil(T / dt)))
+
+        coeffs = [self.quintic_zero_bv_ba(q0[i], q1[i], T) for i in range(len(self.joint_names))]
+
+        traj = JointTrajectory()
+        traj.joint_names = list(self.joint_names)
+
+        for k in range(1, N + 1):
+            t = min(T, k * dt)
+            pt = JointTrajectoryPoint()
+            pos = []; vel = []; acc = []
+            for i in range(len(self.joint_names)):
+                q, qd, qdd = self.eval_quintic(coeffs[i], t)
+                pos.append(q); vel.append(qd); acc.append(qdd)
+            pt.positions = pos
+            pt.velocities = vel
+            pt.accelerations = acc
+            pt.time_from_start = Duration(seconds=float(t)).to_msg()
+            traj.points.append(pt)
+
+        self.reset_plots_for_new_command(T)
+        traj.header.stamp = (self.get_clock().now() + Duration(seconds=self.start_delay_sec)).to_msg()
+        self.traj_pub.publish(traj)
+
+        self.get_logger().info(f"Published trajectory: T={T:.3f}s, {len(traj.points)} points -> {self.trajectory_topic}")
+        self.status_label.setText(f"Published trajectory (T={T:.2f}s, {len(traj.points)} pts)")
+
+    # ---------- Commands ----------
+    def move_to_joint_angles(self):
+        target_deg = []
+        for i in range(len(self.joint_names)):
+            try:
+                v = float(self.angle_entries[i].text())
+            except ValueError:
+                self.status_label.setText(f"Error: Angle {i} invalid")
+                return
+            if v < -180.0 or v > 180.0:
+                self.status_label.setText(f"Error: Angle {i} out of [-180,180]")
+                return
+            target_deg.append(v)
+        self.last_target_deg = list(target_deg)
+        q_target_rad = [deg2rad(v) for v in target_deg]
+        self.plan_and_publish(q_target_rad)
+
+    def move_to_cartesian_position(self):
+        # GUI XYZ (cm) -> meters (no swap)
+        try:
+            x_cm = float(self.x_entry.text())
+            y_cm = float(self.y_entry.text())
+            z_cm = float(self.z_entry.text())
+        except ValueError:
+            self.status_label.setText("Invalid X/Y/Z")
+            return
+
+        Xg = x_cm / 100.0
+        Yg = y_cm / 100.0
+        Zg = z_cm / 100.0
+
+        # Show live target XYZ on the GUI
+        self.target_xyz_label.setText(f"Target XYZ: X={x_cm:.2f} cm, Y={y_cm:.2f} cm, Z={z_cm:.2f} cm")
+
+        # ---- Reachability check & straight-pose bias for vertical targets ----
+        r_xy = math.hypot(Xg, Yg)
+        z_from_shoulder = Zg - self.base_height
+        dist_planar = math.hypot(r_xy, z_from_shoulder)
+        max_reach = self.L_upper + self.L_forearm + max(0.0, self.L_tool)
+
+        if dist_planar > max_reach + 1e-6:
+            self.status_label.setText(
+                f"Warning: target outside reach (need {dist_planar*100:.1f} cm, have {max_reach*100:.1f} cm)."
+            )
+
+        # Seed IK:
+        q_full_init = np.zeros(len(self.chain.links))
+        # prefer "straight" for near-vertical targets (helps R1,R2,R4 stay near 0)
+        if r_xy < 0.03:  # within 3 cm of the base axis
+            pass  # zeros already prefer straight; leave as is
+        elif self.have_state:
+            # otherwise, seed from current pose for continuity
+            for name, idx in self.ik_indices.items():
+                q_full_init[idx] = self.current_pos_rad[self.joint_names.index(name)]
+        else:
+            # default zeros already set
+            pass
+
+        target_pos = np.array([Xg, Yg, Zg])
+
+        try:
+            sol = self.chain.inverse_kinematics(
+                target_position=target_pos,
+                initial_position=q_full_init,
+                max_iter=100,
+            )
+        except Exception as e:
+            self.status_label.setText(f"IK error: {e}")
+            self.get_logger().warn(f"IK exception: {e}")
+            return
+
+        q_target = [float(sol[self.ik_indices[name]]) for name in self.joint_names]
+
+        # OPTIONAL: clamp to URDF limits if ikpy returns something out-of-range
+        if self.urdf_limits:
+            for i, name in enumerate(self.joint_names):
+                if name in self.urdf_limits:
+                    lo, hi = self.urdf_limits[name]
+                    q_target[i] = clamp(q_target[i], lo, hi)
+
+        self.last_target_deg = [rad2deg(q) for q in q_target]
+
+        self.get_logger().info(
+            f"GUI XYZ({x_cm:.2f},{y_cm:.2f},{z_cm:.2f} cm) -> meters ({Xg:.3f},{Yg:.3f},{Zg:.3f}); "
+            f"q={['%.3f'%q for q in q_target]}"
+        )
+
+        self.plan_and_publish(q_target)
+
+    # ---------- Main loop ----------
+    def run(self):
+        self.app.exec()
+        try:
+            rclpy.shutdown()
+        except Exception:
+            pass
+
+
+def main():
+    rclpy.init()
+    gui = ArmR5ControlGUI()
+    gui.run()
+
+
+if __name__ == "__main__":
+    main()

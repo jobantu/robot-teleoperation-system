@@ -1,0 +1,77 @@
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry]
+name = "robot-teleoperation-system"
+version = "1.0.0"
+description = "Integrated robot teleoperation system combining hand tracking and ROS2 simulation"
+authors = ["Your Team <your.email@example.com>"]
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/your-username/robot-teleoperation-system"
+keywords = ["robotics", "teleoperation", "hand-tracking", "ros2", "gazebo"]
+
+[tool.poetry.dependencies]
+python = "^3.10"
+
+# Core dependencies
+numpy = "^1.23.0"
+pydantic = "^1.10.0"
+pynput = "^1.7"
+opencv-python = "^4.8.0"
+scipy = "^1.10.0"
+
+# Optional hand tracking backends
+mediapipe = { version = "*", optional = true }
+wilor-mini = { git = "https://github.com/Joeclinton1/WiLoR-mini", optional = true }
+
+# ROS2 integration (optional - use conda for full ROS2 stack)
+rclpy = { version = "*", optional = true }
+rclcpp-bindings = { version = "*", optional = true }
+
+# MQTT support
+paho-mqtt = { version = "^1.7.0", optional = true }
+
+# Utilities
+pyyaml = "^6.0"
+click = "^8.1.0"
+loguru = "^0.7.0"
+
+[tool.poetry.extras]
+wilor = ["wilor-mini"]
+mediapipe = ["mediapipe"]
+mqtt = ["paho-mqtt"]
+ros2 = ["rclpy"]
+all = ["wilor-mini", "mediapipe", "paho-mqtt", "rclpy"]
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^7.4.0"
+pytest-cov = "^4.1.0"
+pytest-asyncio = "^0.21.0"
+black = "^23.0.0"
+ruff = "^0.0.280"
+mypy = "^1.4.0"
+sphinx = "^7.0.0"
+
+[tool.ruff]
+select = ["E", "F", "W", "I", "N", "UP"]
+ignore = ["E501"]
+exclude = ["__pycache__", ".venv", "build", "dist", "install"]
+line-length = 120
+
+[tool.black]
+line-length = 120
+target-version = ['py310']
+exclude = '/(\.git|\.venv|install|build|dist)/'
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --cov=src --cov-report=html"

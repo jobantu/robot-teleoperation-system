@@ -1,0 +1,31 @@
+gripper_controller:
+  ros__parameters:
+    type: joint_trajectory_controller/JointTrajectoryController
+    joints:
+      - ServoGear
+      - LeftGripper
+      - LeftPivotArm
+      - PassifGear
+      - RightGripper
+      - RightPivotArm
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity
+    state_publish_rate: 50.0
+    action_monitor_rate: 20.0
+    allow_partial_joints_goal: true
+    hardware_state_has_offset: true
+    deduce_states_from_derivatives: true
+    constraints:
+      stopped_velocity_tolerance: 0.01
+      goal_time: 0.0
+    gains:
+      ServoGear: {p: 100.0, i: 0.01, d: 1.0}
+      LeftGripper: {p: 100.0, i: 0.01, d: 1.0}
+      LeftPivotArm: {p: 100.0, i: 0.01, d: 1.0}
+      PassifGear: {p: 100.0, i: 0.01, d: 1.0}
+      RightGripper: {p: 100.0, i: 0.01, d: 1.0}
+      RightPivotArm: {p: 100.0, i: 0.01, d: 1.0}
+    use_sim_time: true

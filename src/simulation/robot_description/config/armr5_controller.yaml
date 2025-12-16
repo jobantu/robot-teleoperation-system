@@ -1,0 +1,29 @@
+armr5_controller:
+  ros__parameters:
+    type: joint_trajectory_controller/JointTrajectoryController
+    joints:
+      - R0_Yaw
+      - R1_Pitch
+      - R2_Pitch
+      - R3_Yaw
+      - R4_Pitch
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity
+    state_publish_rate: 50.0
+    action_monitor_rate: 20.0
+    allow_partial_joints_goal: true
+    hardware_state_has_offset: true
+    deduce_states_from_derivatives: true
+    constraints:
+      stopped_velocity_tolerance: 0.01
+      goal_time: 0.0
+    gains:
+      R0_Yaw: {p: 500.0, i: 0.01, d: 5.0}
+      R1_Pitch: {p: 500.0, i: 0.01, d: 5.0}
+      R2_Pitch: {p: 500.0, i: 0.01, d: 5.0}
+      R3_Yaw: {p: 500.0, i: 0.01, d: 5.0}
+      R4_Pitch: {p: 500.0, i: 0.01, d: 5.0}
+    use_sim_time: true

@@ -1,0 +1,42 @@
+name: python-3.10
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  # Python
+  - python=3.10
+  - pip
+
+  # Core libraries
+  - numpy
+  - scipy
+  - opencv
+  - pydantic
+
+  # Build tools
+  - cmake
+  - make
+  - gcc_linux-64
+  - gxx_linux-64
+
+  # ROS2 Jazzy
+  - ros-jazzy-desktop
+  - ros-jazzy-ros2-control
+  - ros-jazzy-ros2-controllers
+  - ros-jazzy-moveit
+  - ros-jazzy-gazebo-ros
+  - ros-jazzy-tf2-tools
+  - ros-jazzy-xacro
+
+  # Development tools
+  - git
+  - colcon-common-extensions
+  - rosdep
+
+  # Optional GPU support
+  - cudatoolkit=12.1  # Adjust based on your GPU capability
+  - pytorch::pytorch::* # Will be installed via pip for GPU support
+
+  # System utilities
+  - ffmpeg
+  - meshlab
